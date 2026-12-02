@@ -740,6 +740,33 @@ impl syn::parse::Parse for LoopInput {
     }
 }
 
+/// Bind each loop modifies target's pointer and entry validity, and build its validity conjunct.
+fn loop_targets_validity(targets: &[Expr], loop_stmt: &Stmt) -> (Vec<Stmt>, Option<Expr>) {
+    if targets.is_empty() {
+        return (Vec::new(), None);
+    }
+    let loop_id = generate_unique_id_from_span(loop_stmt);
+    let idents: Vec<Ident> = (0..targets.len())
+        .map(|idx| format_ident!("__kani_loop_target{}_{}", loop_id, idx))
+        .collect();
+    let entry_idents: Vec<Ident> = (0..targets.len())
+        .map(|idx| format_ident!("__kani_loop_target_entry{}_{}", loop_id, idx))
+        .collect();
+    let mut stmts: Vec<Stmt> = Vec::new();
+    for ((ident, entry_ident), target) in idents.iter().zip(&entry_idents).zip(targets) {
+        stmts.push(parse_quote! {
+            let #ident = &raw const *(#target);
+        });
+        stmts.push(parse_quote! {
+            let #entry_ident = kani::internal::loop_target_was_valid(&raw const *(#target));
+        });
+    }
+    let targets_valid: Expr = parse_quote! {
+        (true #(&& kani::internal::loop_target_holds_valid_value(#idents, #entry_idents))*)
+    };
+    (stmts, Some(targets_valid))
+}
+
 pub fn loop_invariant(attr: TokenStream, item: TokenStream) -> TokenStream {
     // parse the stmt of the loop
     let LoopInput(mut loop_stmt) = parse_macro_input!(item as LoopInput);
@@ -751,8 +778,13 @@ pub fn loop_invariant(attr: TokenStream, item: TokenStream) -> TokenStream {
     // The binding of the loop modifies clause of the loop, if any, which is put right before the
     // loop (after the code generated below for the loop, e.g. the `on_entry` variables or the
     // initialization of a `for` loop), so that it is attached to this loop.
-    let modifies_stmts = match take_loop_modifies(&mut loop_stmt) {
-        Ok(targets) => targets.map(|targets| loop_modifies_binding(&targets)).unwrap_or_default(),
+    let (modifies_stmts, targets_valid) = match take_loop_modifies(&mut loop_stmt) {
+        Ok(Some(targets)) => {
+            let (mut stmts, targets_valid) = loop_targets_validity(&targets, &loop_stmt);
+            stmts.extend(loop_modifies_binding(&targets));
+            (stmts, targets_valid)
+        }
+        Ok(None) => (Vec::new(), None),
         Err(err) => return err.to_compile_error().into(),
     };
     loop_stmt = while_let_rewrite(loop_stmt);
@@ -850,12 +882,17 @@ pub fn loop_invariant(attr: TokenStream, item: TokenStream) -> TokenStream {
     register_name.push_str(&loop_id);
     let register_ident = format_ident!("{}", register_name);
 
+    let registered_inv_expr: Expr = match &targets_valid {
+        Some(targets_valid) => parse_quote! { (#inv_expr) && #targets_valid },
+        None => inv_expr.clone(),
+    };
+
     match &mut loop_stmt {
         &mut Stmt::Expr(ref mut e, _) => match *e {
             Expr::While(ref mut ew) => {
                 let new_cond: Expr = syn::parse(
                     quote_spanned!(original_span =>
-                        #register_ident(&||->bool{#inv_expr}, 0))
+                        #register_ident(&||->bool{#registered_inv_expr}, 0))
                     .into(),
                 )
                 .unwrap();
@@ -868,7 +905,7 @@ pub fn loop_invariant(attr: TokenStream, item: TokenStream) -> TokenStream {
             }
             Expr::Loop(ref mut el) => {
                 let invstmt: Stmt = syn::parse(quote_spanned!(original_span =>
-                    if !(#register_ident(&||->bool{#inv_expr}, 0)) {assert!(false); unreachable!()};)
+                    if !(#register_ident(&||->bool{#registered_inv_expr}, 0)) {assert!(false); unreachable!()};)
                     .into()).unwrap();
                 let mut new_stmts: Vec<Stmt> = Vec::new();
                 new_stmts.push(invstmt);

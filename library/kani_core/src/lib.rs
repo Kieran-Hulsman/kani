@@ -643,6 +643,9 @@ macro_rules! kani_intrinsics {
             use crate::kani::Arbitrary;
             use core::ptr;
 
+            #[doc(hidden)]
+            pub use super::valid_value::{loop_target_holds_valid_value, loop_target_was_valid};
+
             /// Helper trait for code generation for `modifies` contracts.
             ///
             /// We allow the user to provide us with a pointer-like object that we convert as needed.

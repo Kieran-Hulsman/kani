@@ -8,6 +8,7 @@
 //! It would be too nasty if we spread around these sort of undocumented hooks in place, so
 //! this module addresses this issue.
 
+use crate::args::ExtraChecks;
 use crate::codegen_cprover_gotoc::codegen::{PropertyClass, bb_label};
 use crate::codegen_cprover_gotoc::{GotocCtx, utils};
 use crate::kani_middle::attributes;
@@ -932,6 +933,11 @@ impl GotocHook for LoopInvariantRegister {
                 let generated =
                     gcx.transformer.generated_loop_modifies(current_fn, instance).to_vec();
                 assigns.extend(generated.into_iter().map(|local| gcx.codegen_local(local, loc)));
+                // The validity checks' updates are allowed in loops with a clause, not in others.
+                if gcx.queries.args().ub_check.contains(&ExtraChecks::Validity) {
+                    let written = gcx.kani_statics(&["KaniTrackedByteWritten"]);
+                    assigns.extend(written.iter().map(|symbol| symbol.to_expr()));
+                }
                 if assigns.is_empty() {
                     // The clause has no target (e.g. `#[kani::loop_modifies()]`, or only targets
                     // of zero size). CBMC infers the write set of a loop whose assigns clause has

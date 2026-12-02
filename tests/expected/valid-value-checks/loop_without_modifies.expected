@@ -1,0 +1,11 @@
+Checking harness check_contract_with_writes...
+VERIFICATION:- SUCCESSFUL
+
+Checking harness check_loop_without_modifies_with_writes...
+Failed Checks: Check that *var_22 is assignable
+VERIFICATION:- FAILED
+
+Checking harness check_loop_without_modifies_and_without_writes...
+VERIFICATION:- SUCCESSFUL
+
+Complete - 2 successfully verified harnesses, 1 failures, 3 total.

@@ -242,6 +242,20 @@ macro_rules! kani_mem {
             kani_intrinsic()
         }
 
+        /// Check if the value at the given location meets `T`'s validity requirements at `offset`.
+        ///
+        /// # Safety
+        ///
+        /// - Users have to ensure that the pointed to memory is allocated.
+        #[kanitool::fn_marker = "ValidValueAtIntrinsic"]
+        #[inline(never)]
+        pub(crate) unsafe fn has_valid_value_at<T, const IN_INVARIANT: bool>(
+            _ptr: *const T,
+            _offset: usize,
+        ) -> bool {
+            kani_intrinsic()
+        }
+
         /// Check whether `len * size_of::<T>()` bytes are initialized starting from `ptr`.
         #[kanitool::fn_marker = "IsInitializedIntrinsic"]
         #[inline(never)]

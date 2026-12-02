@@ -15,7 +15,7 @@
 //!   2. We could avoid checking places that have been checked before.
 use crate::args::ExtraChecks;
 use crate::kani_middle::attributes::attrs_by_path;
-use crate::kani_middle::kani_functions::{KaniFunction, KaniIntrinsic, KaniModel};
+use crate::kani_middle::kani_functions::{KaniFunction, KaniHook, KaniIntrinsic, KaniModel};
 use crate::kani_middle::transform::body::{
     CheckType, InsertPosition, MutableBody, SourceInstruction, synthetic_source_info,
 };
@@ -44,6 +44,9 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Debug;
 use strum_macros::AsRefStr;
 use tracing::{debug, trace};
+
+/// What the `checked_offset` model returns when a read must check its whole value.
+const CHECK_WHOLE_VALUE: u128 = (usize::MAX - 1) as u128;
 
 /// Instrument the code with checks for invalid values.
 #[derive(Debug, Clone)]
@@ -134,8 +137,36 @@ impl ValidValuePass {
                     }
                 }
                 SourceOp::DerefValidity { pointee_ty, rvalue, ranges } => {
+                    let ptr = body.insert_assignment(rvalue, &mut source, InsertPosition::Before);
+                    let (offset, after_loop) =
+                        self.call_checked_offset(body, &mut source, ptr, pointee_ty);
                     for range in ranges {
-                        let result = build_limits(body, &range, rvalue.clone(), &mut source);
+                        let valid = build_limits(
+                            body,
+                            &range,
+                            Rvalue::Use(Operand::Copy(Place::from(ptr)), WithRetag::No),
+                            &mut source,
+                        );
+                        let outside = build_outside(
+                            body,
+                            &range,
+                            Operand::Copy(Place::from(offset)),
+                            &mut source,
+                        );
+                        let skipped = body.insert_binary_op(
+                            BinOp::BitAnd,
+                            Operand::Copy(Place::from(after_loop)),
+                            move_local(outside),
+                            &mut source,
+                            InsertPosition::Before,
+                        );
+                        let result = body.insert_binary_op(
+                            BinOp::BitOr,
+                            move_local(skipped),
+                            Operand::Copy(Place::from(valid)),
+                            &mut source,
+                            InsertPosition::Before,
+                        );
                         let msg =
                             format!("Undefined Behavior: Invalid value of type `{pointee_ty}`",);
                         body.insert_check(
@@ -145,6 +176,7 @@ impl ValidValuePass {
                             Some(result),
                             &msg,
                         );
+                        self.assume(body, &mut source, valid);
                     }
                 }
                 SourceOp::UnsupportedCheck { check, ty } => {
@@ -170,6 +202,22 @@ impl ValidValuePass {
                         Ty::new_tuple(&[]),
                     );
                 }
+                SourceOp::CopyUntyped { src, dst, count, elem_size, swap } => {
+                    let span = source.span(body.blocks());
+                    let pointee = pointee_ty(src.ty(body.locals()).unwrap());
+                    let count =
+                        count.unwrap_or_else(|| body.new_uint_operand(1, UintTy::Usize, span));
+                    let elem_size = body.new_uint_operand(elem_size as u128, UintTy::Usize, span);
+                    let swap = bool_operand(swap, span);
+                    self.call_model(
+                        body,
+                        &mut source,
+                        KaniModel::CopyUntypedWrite,
+                        pointee,
+                        vec![src, dst, count, elem_size, swap],
+                        Ty::new_tuple(&[]),
+                    );
+                }
                 SourceOp::UntypedLoad { ptr, dest, ty, ranges } => {
                     let span = source.span(body.blocks());
                     let ptr = body.insert_assignment(
@@ -179,13 +227,12 @@ impl ValidValuePass {
                     );
                     let size = ty.layout().unwrap().shape().size.bytes() as u128;
                     let size = body.new_uint_operand(size, UintTy::Usize, span);
-                    let untyped = self.call_model(
+                    let untyped = self.call_offset_model(
                         body,
                         &mut source,
-                        KaniModel::IsUntypedWrite,
-                        ty,
-                        vec![Operand::Copy(Place::from(ptr)), size],
-                        Ty::bool_ty(),
+                        KaniModel::UntypedWriteOffset,
+                        ptr,
+                        size,
                     );
                     // Continue after the call, where `dest` holds the loaded value.
                     let dest_ptr = body.insert_assignment(
@@ -206,13 +253,12 @@ impl ValidValuePass {
                     );
                     let size = ty.layout().unwrap().shape().size.bytes() as u128;
                     let size = body.new_uint_operand(size, UintTy::Usize, span);
-                    let untyped = self.call_model(
+                    let untyped = self.call_offset_model(
                         body,
                         &mut source,
-                        KaniModel::IsUntypedWrite,
-                        ty,
-                        vec![Operand::Copy(Place::from(ptr)), size],
-                        Ty::bool_ty(),
+                        KaniModel::UntypedWriteOffset,
+                        ptr,
+                        size,
                     );
                     self.check_untyped_value(body, &mut source, ptr, untyped, ty, ranges);
                 }
@@ -220,7 +266,7 @@ impl ValidValuePass {
         }
     }
 
-    /// Check that the `ty` at `ptr` is valid if `untyped` holds, or report `ty` as unsupported if
+    /// Check that the `ty` at `ptr` is valid at offset `untyped`, or report `ty` as unsupported if
     /// Kani can't express its validity (`ranges` is `Err`).
     fn check_untyped_value(
         &self,
@@ -231,13 +277,9 @@ impl ValidValuePass {
         ty: Ty,
         ranges: Result<Vec<ValidValueReq>, String>,
     ) {
-        let typed = body.insert_assignment(
-            Rvalue::UnaryOp(UnOp::Not, Operand::Copy(Place::from(untyped))),
-            source,
-            InsertPosition::Before,
-        );
         match ranges {
             Ok(ranges) => {
+                let (checked, after_loop) = self.call_checked_offset(body, source, ptr, ty);
                 for range in ranges {
                     let valid = build_limits(
                         body,
@@ -245,9 +287,11 @@ impl ValidValuePass {
                         Rvalue::Use(Operand::Copy(Place::from(ptr)), WithRetag::No),
                         source,
                     );
+                    let outside =
+                        build_outside(body, &range, Operand::Copy(Place::from(untyped)), source);
                     let result = body.insert_binary_op(
                         BinOp::BitOr,
-                        Operand::Copy(Place::from(typed)),
+                        move_local(outside),
                         Operand::Copy(Place::from(valid)),
                         source,
                         InsertPosition::Before,
@@ -260,6 +304,28 @@ impl ValidValuePass {
                         Some(result),
                         &msg,
                     );
+                    let untracked =
+                        build_outside(body, &range, Operand::Copy(Place::from(checked)), source);
+                    let assumed = body.insert_binary_op(
+                        BinOp::BitAnd,
+                        Operand::Copy(Place::from(after_loop)),
+                        move_local(untracked),
+                        source,
+                        InsertPosition::Before,
+                    );
+                    let not_assumed = body.insert_assignment(
+                        Rvalue::UnaryOp(UnOp::Not, move_local(assumed)),
+                        source,
+                        InsertPosition::Before,
+                    );
+                    let valid_or_not_assumed = body.insert_binary_op(
+                        BinOp::BitOr,
+                        move_local(valid),
+                        move_local(not_assumed),
+                        source,
+                        InsertPosition::Before,
+                    );
+                    self.assume(body, source, valid_or_not_assumed);
                 }
             }
             Err(_) => {
@@ -267,7 +333,16 @@ impl ValidValuePass {
                     "Kani currently doesn't support checking validity of `read of bytes \
                                  written without a type check` for `{ty}`"
                 );
-                self.unsupported_check_if(body, source, untyped, &reason);
+                let span = source.span(body.blocks());
+                let max = body.new_uint_operand(usize::MAX as u128, UintTy::Usize, span);
+                let covered = body.insert_binary_op(
+                    BinOp::Ne,
+                    Operand::Copy(Place::from(untyped)),
+                    max,
+                    source,
+                    InsertPosition::Before,
+                );
+                self.unsupported_check_if(body, source, covered, &reason);
             }
         }
     }
@@ -319,6 +394,20 @@ impl ValidValuePass {
         );
     }
 
+    fn assume(&self, body: &mut MutableBody, source: &mut SourceInstruction, cond: Local) {
+        let assume = self.kani_functions[&KaniHook::Assume.into()];
+        let assume = Instance::resolve(assume, &GenericArgs(vec![])).unwrap();
+        let span = source.span(body.blocks());
+        let ret = body.new_local(Ty::new_tuple(&[]), span, Mutability::Not);
+        body.insert_call(
+            &assume,
+            source,
+            InsertPosition::Before,
+            vec![move_local(cond)],
+            Place::from(ret),
+        );
+    }
+
     /// Insert a call to the model `model::<ty>(args)` and return the local with its result.
     fn call_model(
         &self,
@@ -336,6 +425,54 @@ impl ValidValuePass {
         let ret = body.new_local(ret_ty, span, Mutability::Not);
         body.insert_call(&instance, source, InsertPosition::Before, args, Place::from(ret));
         ret
+    }
+
+    /// Insert a call to `model(ptr as *const u8, size)` and return the local with its result.
+    fn call_offset_model(
+        &self,
+        body: &mut MutableBody,
+        source: &mut SourceInstruction,
+        model: KaniModel,
+        ptr: Local,
+        size: Operand,
+    ) -> Local {
+        let span = source.span(body.blocks());
+        let bytes = body.insert_ptr_cast(
+            Operand::Copy(Place::from(ptr)),
+            Ty::unsigned_ty(UintTy::U8),
+            Mutability::Not,
+            source,
+            InsertPosition::Before,
+        );
+        let def = self.kani_functions[&model.into()];
+        let instance = Instance::resolve(def, &GenericArgs(vec![])).unwrap();
+        let ret = body.new_local(Ty::usize_ty(), span, Mutability::Not);
+        let args = vec![Operand::Copy(Place::from(bytes)), size];
+        body.insert_call(&instance, source, InsertPosition::Before, args, Place::from(ret));
+        ret
+    }
+
+    /// Insert a call to `checked_offset` for the `ty` at `ptr`; return it and if it's after a loop.
+    fn call_checked_offset(
+        &self,
+        body: &mut MutableBody,
+        source: &mut SourceInstruction,
+        ptr: Local,
+        ty: Ty,
+    ) -> (Local, Local) {
+        let span = source.span(body.blocks());
+        let size = ty.layout().unwrap().shape().size.bytes() as u128;
+        let size = body.new_uint_operand(size, UintTy::Usize, span);
+        let offset = self.call_offset_model(body, source, KaniModel::CheckedOffset, ptr, size);
+        let whole_value = body.new_uint_operand(CHECK_WHOLE_VALUE, UintTy::Usize, span);
+        let after_loop = body.insert_binary_op(
+            BinOp::Ne,
+            Operand::Copy(Place::from(offset)),
+            whole_value,
+            source,
+            InsertPosition::Before,
+        );
+        (offset, after_loop)
     }
 
     /// Choose the byte whose untyped writes the checks track, where the harness starts.
@@ -548,6 +685,9 @@ enum SourceOp {
     /// type is. So untyped writes are only recorded, and the reads that cover them are checked.
     SetUntyped { ptr: Rvalue, count: Option<Operand>, elem_size: u64, untyped: bool },
 
+    /// Record a raw copy (or swap) of `count` values (one if `None`) from `src` to `dst`.
+    CopyUntyped { src: Operand, dst: Operand, count: Option<Operand>, elem_size: u64, swap: bool },
+
     /// A typed read of `place`, of type `ty`, from memory that may have been written untyped:
     /// check its value if one of its bytes was. `ranges` is `Err` if Kani can't express the
     /// validity of `ty`, which is then reported as unsupported, but only if the read covers bytes
@@ -755,6 +895,25 @@ impl<'a, 'b> CheckValueVisitor<'a, 'b> {
         });
     }
 
+    /// A raw copy (or swap) of `count` values from the pointer `src` to the pointer `dst`.
+    fn record_untyped_copy(
+        &mut self,
+        src: &Operand,
+        dst: &Operand,
+        count: Option<Operand>,
+        swap: bool,
+    ) {
+        let elem_ty = pointee_ty(dst.ty(self.locals).unwrap());
+        let Ok(layout) = elem_ty.layout() else { return };
+        self.push_target(SourceOp::CopyUntyped {
+            src: src.clone(),
+            dst: dst.clone(),
+            count,
+            elem_size: layout.shape().size.bytes() as u64,
+            swap,
+        });
+    }
+
     /// Narrow checks only for an optional leading dereference and ordinary struct/tuple fields.
     /// Other projections retain the existing conservative checks.
     fn supports_precise_access(&self, place: &Place) -> bool {
@@ -842,7 +1001,7 @@ impl MirVisitor for CheckValueVisitor<'_, '_> {
                 StatementKind::Intrinsic(NonDivergingIntrinsic::CopyNonOverlapping(copy)) => {
                     // A copy writes bytes, not values: the destination's bytes are written
                     // untyped, and the reads that cover them are checked.
-                    self.record_untyped_write(&copy.dst, Some(copy.count.clone()));
+                    self.record_untyped_copy(&copy.src, &copy.dst, Some(copy.count.clone()), false);
                 }
                 StatementKind::Assign(place, rvalue) => {
                     // First check rvalue.
@@ -901,14 +1060,23 @@ impl MirVisitor for CheckValueVisitor<'_, '_> {
                         Some("write_bytes") | Some("volatile_set_memory") => {
                             self.record_untyped_write(&args[0], Some(args[2].clone()));
                         }
-                        Some("copy") => self.record_untyped_write(&args[1], Some(args[2].clone())),
+                        Some("copy") => self.record_untyped_copy(
+                            &args[0],
+                            &args[1],
+                            Some(args[2].clone()),
+                            false,
+                        ),
                         Some("volatile_copy_memory")
                         | Some("volatile_copy_nonoverlapping_memory") => {
-                            self.record_untyped_write(&args[0], Some(args[2].clone()));
+                            self.record_untyped_copy(
+                                &args[1],
+                                &args[0],
+                                Some(args[2].clone()),
+                                false,
+                            );
                         }
                         Some("typed_swap_nonoverlapping") => {
-                            self.record_untyped_write(&args[0], None);
-                            self.record_untyped_write(&args[1], None);
+                            self.record_untyped_copy(&args[0], &args[1], None, true);
                         }
                         // Volatile accesses read and write through the pointer without a MIR
                         // place: treat them as a typed read and a store through the pointer.
@@ -1390,6 +1558,47 @@ pub fn build_limits(
             )
         }
     }
+}
+
+/// Instrument MIR to check the value at `rvalue_ptr` satisfies `req` if `req` covers `offset`.
+pub fn build_limits_at(
+    body: &mut MutableBody,
+    req: &ValidValueReq,
+    rvalue_ptr: Rvalue,
+    offset: Operand,
+    source: &mut SourceInstruction,
+) -> Local {
+    let valid = build_limits(body, req, rvalue_ptr, source);
+    let outside = build_outside(body, req, offset, source);
+    body.insert_binary_op(
+        BinOp::BitOr,
+        move_local(outside),
+        move_local(valid),
+        source,
+        InsertPosition::Before,
+    )
+}
+
+/// Build whether the byte at `offset` is outside the bytes that `req` covers.
+fn build_outside(
+    body: &mut MutableBody,
+    req: &ValidValueReq,
+    offset: Operand,
+    source: &mut SourceInstruction,
+) -> Local {
+    let span = source.span(body.blocks());
+    let start = body.new_uint_operand(req.offset as u128, UintTy::Usize, span);
+    let end = body.new_uint_operand((req.offset + req.size.bytes()) as u128, UintTy::Usize, span);
+    let before =
+        body.insert_binary_op(BinOp::Lt, offset.clone(), start, source, InsertPosition::Before);
+    let after = body.insert_binary_op(BinOp::Ge, offset, end, source, InsertPosition::Before);
+    body.insert_binary_op(
+        BinOp::BitOr,
+        move_local(before),
+        move_local(after),
+        source,
+        InsertPosition::Before,
+    )
 }
 
 fn build_single_limit(

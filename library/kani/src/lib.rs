@@ -12,7 +12,9 @@
 #![feature(generic_const_exprs)]
 #![allow(incomplete_features)]
 // Features used for tests only.
-#![cfg_attr(test, feature(core_intrinsics, portable_simd))]
+#![cfg_attr(test, feature(portable_simd))]
+// Used by the valid-value tracking, to subtract without a call or an overflow check.
+#![feature(core_intrinsics)]
 // Required for `rustc_diagnostic_item` and `core_intrinsics`
 #![allow(internal_features)]
 // Required for implementing memory predicates.

@@ -1,0 +1,64 @@
+Checking harness check_char_target_invalid_byte...
+Failed Checks: Check invariant after step for loop check_char_target_invalid_byte.0
+VERIFICATION:- FAILED
+
+Checking harness check_char_target...
+VERIFICATION:- SUCCESSFUL
+
+Checking harness check_nested_loops_invalid_byte...
+Failed Checks: Check invariant after step for loop check_nested_loops_invalid_byte.0
+VERIFICATION:- FAILED
+
+Checking harness check_nested_loops...
+VERIFICATION:- SUCCESSFUL
+
+Checking harness check_swap_invalid_byte_read_after...
+Failed Checks: Undefined Behavior: Invalid value of type `[Flag; 2]`
+VERIFICATION:- FAILED
+
+Checking harness check_swap_valid_values...
+VERIFICATION:- SUCCESSFUL
+
+Checking harness check_invalid_byte_copied_in_iteration...
+Failed Checks: Check invariant after step for loop check_invalid_byte_copied_in_iteration.0
+VERIFICATION:- FAILED
+
+Checking harness check_invalid_byte_read_in_iteration...
+Failed Checks: Undefined Behavior: Invalid value of type `Flag`
+VERIFICATION:- FAILED
+
+Checking harness check_invalid_byte_before_loop_read_after...
+Failed Checks: Undefined Behavior: Invalid value of type `Flag`
+VERIFICATION:- FAILED
+
+Checking harness check_invalid_byte_left_in_value...
+Failed Checks: Check invariant after step for loop check_invalid_byte_left_in_value.0
+VERIFICATION:- FAILED
+
+Checking harness check_invalid_byte_left_in_slice...
+Failed Checks: Check invariant after step for loop check_invalid_byte_left_in_slice.0
+VERIFICATION:- FAILED
+
+Checking harness check_invalid_byte_before_loop...
+VERIFICATION:- SUCCESSFUL
+
+Checking harness check_invalid_byte_left_by_iteration...
+Failed Checks: Check invariant after step for loop check_invalid_byte_left_by_iteration.0
+VERIFICATION:- FAILED
+
+Checking harness check_bytes_are_unconstrained...
+VERIFICATION:- SUCCESSFUL
+
+Checking harness check_hole_like...
+VERIFICATION:- SUCCESSFUL
+
+Checking harness check_rotate_slice...
+VERIFICATION:- SUCCESSFUL
+
+Checking harness check_copy_bytes_in_loop...
+VERIFICATION:- SUCCESSFUL
+
+Checking harness check_copy_into_array...
+VERIFICATION:- SUCCESSFUL
+
+Complete - 9 successfully verified harnesses, 9 failures, 18 total.

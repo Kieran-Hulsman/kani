@@ -18,16 +18,18 @@ use crate::kani_middle::transform::check_uninit::PointeeInfo;
 use crate::kani_middle::transform::check_uninit::{
     PointeeLayout, mk_layout_operand, resolve_mem_init_fn,
 };
-use crate::kani_middle::transform::check_values::{build_limits, ty_validity_per_offset};
+use crate::kani_middle::transform::check_values::{
+    build_limits, build_limits_at, ty_validity_per_offset,
+};
 use crate::kani_middle::transform::{TransformPass, TransformationType};
 use crate::kani_queries::QueryDb;
 use rustc_middle::ty::TyCtxt;
 use rustc_public::CrateDefType;
 use rustc_public::mir::mono::Instance;
 use rustc_public::mir::{
-    AggregateKind, BasicBlock, BinOp, Body, ConstOperand, Local, Mutability, Operand, Place,
-    RETURN_LOCAL, Rvalue, Statement, StatementKind, Terminator, TerminatorKind, UnOp, UnwindAction,
-    WithRetag,
+    AggregateKind, BasicBlock, BinOp, Body, CastKind, ConstOperand, Local, Mutability, Operand,
+    Place, PointerCoercion, RETURN_LOCAL, Rvalue, Statement, StatementKind, Terminator,
+    TerminatorKind, UnOp, UnwindAction, WithRetag,
 };
 use rustc_public::rustc_internal;
 use rustc_public::target::MachineInfo;
@@ -48,6 +50,8 @@ pub struct IntrinsicGeneratorPass {
     kani_defs: HashMap<KaniFunction, FnDef>,
     /// Whether the user enabled uninitialized memory checks when they invoked Kani.
     enable_uninit: bool,
+    /// Whether the user enabled valid value checks when they invoked Kani.
+    enable_valid_value: bool,
 }
 
 impl TransformPass for IntrinsicGeneratorPass {
@@ -100,7 +104,10 @@ impl TransformPass for IntrinsicGeneratorPass {
                     }
                 }
                 KaniIntrinsic::IsInitialized => (true, self.is_initialized_body(body)),
+                KaniIntrinsic::LoopTargetEntry => (true, self.loop_target_body(body, true)),
+                KaniIntrinsic::LoopTargetValid => (true, self.loop_target_body(body, false)),
                 KaniIntrinsic::ValidValue => (true, self.valid_value_body(tcx, body)),
+                KaniIntrinsic::ValidValueAt => (true, self.valid_value_at_body(tcx, body)),
                 // The former two are handled in contracts pass for now, while the latter is handled in the the automatic harness pass.
                 KaniIntrinsic::WriteAny
                 | KaniIntrinsic::AnyModifies
@@ -115,9 +122,15 @@ impl TransformPass for IntrinsicGeneratorPass {
 impl IntrinsicGeneratorPass {
     pub fn new(unsupported_check_type: CheckType, queries: &QueryDb) -> Self {
         let enable_uninit = queries.args().ub_check.contains(&ExtraChecks::Uninit);
+        let enable_valid_value = queries.args().ub_check.contains(&ExtraChecks::Validity);
         let kani_defs = queries.kani_functions().clone();
         debug!(?kani_defs, ?enable_uninit, "IntrinsicGeneratorPass::new");
-        IntrinsicGeneratorPass { unsupported_check_type, enable_uninit, kani_defs }
+        IntrinsicGeneratorPass {
+            unsupported_check_type,
+            enable_uninit,
+            enable_valid_value,
+            kani_defs,
+        }
     }
 
     /// Generate the body for valid value. Which should be something like:
@@ -193,6 +206,208 @@ impl IntrinsicGeneratorPass {
                 );
             }
         }
+        new_body.into()
+    }
+
+    /// Generate the body for valid value at an offset. Which should be something like:
+    ///
+    /// ```
+    /// pub fn has_valid_value_at<T>(ptr: *const T, offset: usize) -> bool {
+    ///     let mut ret = true;
+    ///     let bytes = ptr as *const u8;
+    ///     for req in requirements {
+    ///         ret &= !req.covers(offset) || in_range(bytes, req);
+    ///     }
+    ///     ret
+    /// }
+    /// ```
+    fn valid_value_at_body(&self, tcx: TyCtxt, body: Body) -> Body {
+        let mut new_body = MutableBody::from(body);
+        new_body.clear_body(TerminatorKind::Return);
+        let ret_var = RETURN_LOCAL;
+        let mut terminator = SourceInstruction::Terminator { bb: 0 };
+        let span = new_body.locals()[ret_var].span;
+        let assign = StatementKind::Assign(
+            Place::from(ret_var),
+            Rvalue::Use(
+                Operand::Constant(ConstOperand {
+                    span,
+                    user_ty: None,
+                    const_: MirConst::from_bool(true),
+                }),
+                WithRetag::No,
+            ),
+        );
+        let stmt = Statement { kind: assign, source_info: synthetic_source_info(span) };
+        new_body.insert_stmt(stmt, &mut terminator, InsertPosition::Before);
+        let machine_info = MachineInfo::target();
+
+        let arg_ty = new_body.locals()[1].ty;
+        let TyKind::RigidTy(RigidTy::RawPtr(target_ty, _)) = arg_ty.kind() else { unreachable!() };
+        match ty_validity_per_offset(tcx, &machine_info, target_ty, 0) {
+            Ok(ranges) => {
+                let rvalue = Rvalue::Use(Operand::Copy(Place::from(1)), WithRetag::No);
+                for range in ranges {
+                    let result = build_limits_at(
+                        &mut new_body,
+                        &range,
+                        rvalue.clone(),
+                        Operand::Copy(Place::from(2)),
+                        &mut terminator,
+                    );
+                    let rvalue = Rvalue::BinaryOp(
+                        BinOp::BitAnd,
+                        Operand::Move(Place::from(ret_var)),
+                        Operand::Move(Place::from(result)),
+                    );
+                    let assign = StatementKind::Assign(Place::from(ret_var), rvalue);
+                    let stmt = Statement { kind: assign, source_info: synthetic_source_info(span) };
+                    new_body.insert_stmt(stmt, &mut terminator, InsertPosition::Before);
+                }
+            }
+            Err(msg) => {
+                let reason = format!(
+                    "Kani currently doesn't support checking validity of `{target_ty}`. {msg}"
+                );
+                new_body.insert_check(
+                    &self.unsupported_check_type,
+                    &mut terminator,
+                    InsertPosition::Before,
+                    None,
+                    &reason,
+                );
+            }
+        }
+        new_body.into()
+    }
+
+    /// Generate the body for loop target validity. Which should be something like:
+    ///
+    /// ```
+    /// pub fn loop_target_holds_valid_value<T: ?Sized>(target: *const T, entry_valid: bool) -> bool {
+    ///     // `true` without `-Z valid-value-checks`.
+    ///     // For `loop_target_was_valid` (`entry`): the entry models, and `true` for `_`.
+    ///     match T {
+    ///         [E] => loop_target_values_are_valid::<E>(target, len * size_of::<E>(), entry_valid),
+    ///         [E; N] => loop_target_values_are_valid::<E>(target as *const [E], size_of::<T>(), entry_valid),
+    ///         T: Sized => loop_target_values_are_valid::<T>(target as *const [T; 1] as *const [T], size_of::<T>(), entry_valid),
+    ///         _ => loop_target_is_marked(target as *const u8),
+    ///     }
+    /// }
+    /// ```
+    fn loop_target_body(&self, body: Body, entry: bool) -> Body {
+        let mut new_body = MutableBody::from(body);
+        new_body.clear_body(TerminatorKind::Return);
+        let mut terminator = SourceInstruction::Terminator { bb: 0 };
+        let span = new_body.locals()[RETURN_LOCAL].span;
+        let arg_ty = new_body.locals()[1].ty;
+        let TyKind::RigidTy(RigidTy::RawPtr(target_ty, _)) = arg_ty.kind() else { unreachable!() };
+        let target = Operand::Copy(Place::from(1));
+        let sized = target_ty.layout().is_ok_and(|layout| layout.shape().is_sized());
+        let size = target_ty.layout().ok().map(|layout| layout.shape().size.bytes() as u128);
+        let values_model =
+            if entry { KaniModel::LoopTargetEntry } else { KaniModel::LoopTargetValid };
+        let call = if !self.enable_valid_value {
+            None
+        } else {
+            let values = match target_ty.kind() {
+                TyKind::RigidTy(RigidTy::Slice(elem_ty)) => {
+                    let len = new_body.insert_assignment(
+                        Rvalue::UnaryOp(UnOp::PtrMetadata, target.clone()),
+                        &mut terminator,
+                        InsertPosition::Before,
+                    );
+                    let elem_size = elem_ty.layout().unwrap().shape().size.bytes() as u128;
+                    let elem_size = new_body.new_uint_operand(elem_size, UintTy::Usize, span);
+                    let size = new_body.insert_binary_op(
+                        BinOp::Mul,
+                        Operand::Copy(Place::from(len)),
+                        elem_size,
+                        &mut terminator,
+                        InsertPosition::Before,
+                    );
+                    Some((elem_ty, target.clone(), Operand::Copy(Place::from(size))))
+                }
+                TyKind::RigidTy(RigidTy::Array(elem_ty, _)) => {
+                    let size = new_body.new_uint_operand(size.unwrap(), UintTy::Usize, span);
+                    Some((elem_ty, target.clone(), size))
+                }
+                _ if sized => {
+                    let array_ty = Ty::try_new_array(target_ty, 1).unwrap();
+                    let array = new_body.insert_ptr_cast(
+                        target.clone(),
+                        array_ty,
+                        Mutability::Not,
+                        &mut terminator,
+                        InsertPosition::Before,
+                    );
+                    let array = Operand::Copy(Place::from(array));
+                    let size = new_body.new_uint_operand(size.unwrap(), UintTy::Usize, span);
+                    Some((target_ty, array, size))
+                }
+                _ => None,
+            };
+            match values {
+                Some((elem_ty, values, size)) => {
+                    // The models take the values as a slice, which they index without a call.
+                    let slice_ty =
+                        Ty::new_ptr(Ty::from_rigid_kind(RigidTy::Slice(elem_ty)), Mutability::Not);
+                    let slice = if values.ty(new_body.locals()).unwrap() == slice_ty {
+                        values
+                    } else {
+                        let unsize = CastKind::PointerCoercion(PointerCoercion::Unsize);
+                        let slice = new_body.insert_assignment(
+                            Rvalue::Cast(unsize, values, slice_ty),
+                            &mut terminator,
+                            InsertPosition::Before,
+                        );
+                        Operand::Copy(Place::from(slice))
+                    };
+                    Some((values_model, Some(elem_ty), vec![slice, size]))
+                }
+                None if entry => None,
+                None => {
+                    let bytes = new_body.insert_ptr_cast(
+                        target,
+                        Ty::unsigned_ty(UintTy::U8),
+                        Mutability::Not,
+                        &mut terminator,
+                        InsertPosition::Before,
+                    );
+                    let args = vec![Operand::Copy(Place::from(bytes))];
+                    Some((KaniModel::LoopTargetValidOther, None, args))
+                }
+            }
+        };
+        let Some((model, ty, mut args)) = call else {
+            let assign = StatementKind::Assign(
+                Place::from(RETURN_LOCAL),
+                Rvalue::Use(
+                    Operand::Constant(ConstOperand {
+                        span,
+                        user_ty: None,
+                        const_: MirConst::from_bool(true),
+                    }),
+                    WithRetag::No,
+                ),
+            );
+            let stmt = Statement { kind: assign, source_info: synthetic_source_info(span) };
+            new_body.insert_stmt(stmt, &mut terminator, InsertPosition::Before);
+            return new_body.into();
+        };
+        if !entry && ty.is_some() {
+            args.push(Operand::Copy(Place::from(2)));
+        }
+        let def = self.kani_defs[&model.into()];
+        let generic_args = ty.map(GenericArgKind::Type).into_iter().collect();
+        let instance = Instance::resolve(def, &GenericArgs(generic_args)).unwrap();
+        new_body.insert_call(
+            &instance,
+            &mut terminator,
+            InsertPosition::Before,
+            args,
+            Place::from(RETURN_LOCAL),
+        );
         new_body.into()
     }
 

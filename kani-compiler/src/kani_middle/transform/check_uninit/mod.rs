@@ -95,9 +95,17 @@ const SKIPPED_ITEMS: &[KaniFunction] = &[
     KANI_SET_PANICS_IF,
     KANI_RESTORE_PANIC_PERMISSION,
     // The state of `-Z valid-value-checks`, which `ValidValuePass` instruments the program with.
+    KaniFunction::Model(KaniModel::CheckedOffset),
+    KaniFunction::Model(KaniModel::CopyUntypedWrite),
     KaniFunction::Model(KaniModel::InitializeUntypedWriteState),
-    KaniFunction::Model(KaniModel::IsUntypedWrite),
+    KaniFunction::Model(KaniModel::LoopTargetEntry),
+    KaniFunction::Model(KaniModel::LoopTargetValid),
+    KaniFunction::Model(KaniModel::LoopTargetValidOther),
     KaniFunction::Model(KaniModel::SetUntypedWrite),
+    KaniFunction::Model(KaniModel::UntypedWriteOffset),
+    KaniFunction::Model(KaniModel::WriteLoopTargetsHavocked),
+    KaniFunction::Model(KaniModel::WriteUntypedWriteFlag),
+    KaniFunction::Model(KaniModel::WriteUntypedWriteState),
 ];
 
 /// Instruments the code with checks for uninitialized memory, agnostic to the source of targets.
