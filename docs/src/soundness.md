@@ -30,7 +30,8 @@ These checks are on by default but can be individually disabled with `--no-XXX-c
   invalid for a type (with `write_bytes`, a copy, or through a pointer to a type
   without validity requirements) is not reported by itself; reading them as that
   type is. Like `-Z uninit-checks`, this tracks one byte chosen
-  nondeterministically per harness. This is an unstable feature that may change.
+  nondeterministically per harness. A `loop_modifies` target that is valid when
+  its loop starts must stay valid. This is an unstable feature that may change.
 - **Uninitialized memory** (`-Z uninit-checks`): Checks that memory is
   initialized before being read through pointers. This is an unstable feature
   that may change.

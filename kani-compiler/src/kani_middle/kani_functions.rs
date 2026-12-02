@@ -52,8 +52,14 @@ pub enum KaniIntrinsic {
     AutomaticHarness,
     #[strum(serialize = "IsInitializedIntrinsic")]
     IsInitialized,
+    #[strum(serialize = "LoopTargetEntryIntrinsic")]
+    LoopTargetEntry,
+    #[strum(serialize = "LoopTargetValidIntrinsic")]
+    LoopTargetValid,
     #[strum(serialize = "ValidValueIntrinsic")]
     ValidValue,
+    #[strum(serialize = "ValidValueAtIntrinsic")]
+    ValidValueAt,
     #[strum(serialize = "WriteAnyIntrinsic")]
     WriteAny,
 }
@@ -141,10 +147,14 @@ pub enum KaniModel {
     CheckUpperExpFmt,
     #[strum(serialize = "CheckUpperHexFmtModel")]
     CheckUpperHexFmt,
+    #[strum(serialize = "CheckedOffsetModel")]
+    CheckedOffset,
     #[strum(serialize = "CopyInitStateModel")]
     CopyInitState,
     #[strum(serialize = "CopyInitStateSingleModel")]
     CopyInitStateSingle,
+    #[strum(serialize = "CopyUntypedWriteModel")]
+    CopyUntypedWrite,
     #[strum(serialize = "LoadArgumentModel")]
     LoadArgument,
     #[strum(serialize = "InitializeMemoryInitializationStateModel")]
@@ -161,12 +171,16 @@ pub enum KaniModel {
     IsPtrInitialized,
     #[strum(serialize = "IsStrPtrInitializedModel")]
     IsStrPtrInitialized,
-    #[strum(serialize = "IsUntypedWriteModel")]
-    IsUntypedWrite,
     #[strum(serialize = "IsSliceChunkPtrInitializedModel")]
     IsSliceChunkPtrInitialized,
     #[strum(serialize = "IsSlicePtrInitializedModel")]
     IsSlicePtrInitialized,
+    #[strum(serialize = "LoopTargetEntryModel")]
+    LoopTargetEntry,
+    #[strum(serialize = "LoopTargetValidModel")]
+    LoopTargetValid,
+    #[strum(serialize = "LoopTargetValidOtherModel")]
+    LoopTargetValidOther,
     #[strum(serialize = "OffsetModel")]
     Offset,
     #[strum(serialize = "PtrOffsetFromModel")]
@@ -205,12 +219,16 @@ pub enum KaniModel {
     SizeOfVal,
     #[strum(serialize = "StoreArgumentModel")]
     StoreArgument,
+    #[strum(serialize = "UntypedWriteOffsetModel")]
+    UntypedWriteOffset,
     #[strum(serialize = "WriteAnySliceModel")]
     WriteAnySlice,
     #[strum(serialize = "WriteAnySlimModel")]
     WriteAnySlim,
     #[strum(serialize = "WriteAnyStrModel")]
     WriteAnyStr,
+    #[strum(serialize = "WriteLoopTargetsHavockedModel")]
+    WriteLoopTargetsHavocked,
     #[strum(serialize = "WriteUntypedWriteFlagModel")]
     WriteUntypedWriteFlag,
     #[strum(serialize = "WriteUntypedWriteStateModel")]

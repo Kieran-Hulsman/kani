@@ -6,7 +6,7 @@ use crate::codegen_cprover_gotoc::{
 };
 use crate::kani_middle::attributes::KaniAttributes;
 use cbmc::goto_program::FunctionContract;
-use cbmc::goto_program::{Expr, Lambda, Location};
+use cbmc::goto_program::{Expr, Lambda, Location, Symbol};
 use kani_metadata::AssignsContract;
 use rustc_hir::def_id::DefId as InternalDefId;
 use rustc_public::CrateDef;
@@ -141,37 +141,24 @@ impl GotocCtx<'_, '_> {
 
         // Find the statics Kani's instrumentation writes: the memory-initialization state
         // (`KaniMemoryInitializationState`) and the state of the validity checks
-        // (`KaniUntypedWriteState`). They are tagged with `fn_marker`s (a
-        // `#[rustc_diagnostic_item]` can no longer be applied to statics). Their goto symbols are
-        // named after the statics' mangled names, matching `codegen_static`.
-        let shadow_memory_assign = {
-            let mut crates = rustc_public::find_crates("kani");
-            if crates.is_empty() {
-                // In case we are using `kani_core`.
-                crates.extend(rustc_public::find_crates("core"));
-            }
-            crates
-                .into_iter()
-                .flat_map(|krate| krate.statics())
-                .filter(|static_def| {
-                    matches!(
-                        crate::kani_middle::attributes::fn_marker(*static_def).as_deref(),
-                        Some("KaniMemoryInitializationState" | "KaniUntypedWriteState")
-                    )
-                })
-                .map(|static_def| Instance::from(static_def).mangled_name())
-                .filter_map(|shadow_memory_table| {
-                    self.symbol_table.lookup(&shadow_memory_table).cloned()
-                })
-                .map(|shadow_memory_symbol| {
-                    Lambda::as_contract_for(
-                        &goto_annotated_fn_typ,
-                        None,
-                        shadow_memory_symbol.to_expr(),
-                    )
-                })
-                .collect::<Vec<_>>()
-        };
+        // (`KaniUntypedWriteState`, `KaniTrackedByteWritten`). They are tagged with `fn_marker`s
+        // (a `#[rustc_diagnostic_item]` can no longer be applied to statics). Their goto symbols
+        // are named after the statics' mangled names, matching `codegen_static`.
+        let shadow_memory_assign = self
+            .kani_statics(&[
+                "KaniMemoryInitializationState",
+                "KaniUntypedWriteState",
+                "KaniTrackedByteWritten",
+            ])
+            .into_iter()
+            .map(|shadow_memory_symbol| {
+                Lambda::as_contract_for(
+                    &goto_annotated_fn_typ,
+                    None,
+                    shadow_memory_symbol.to_expr(),
+                )
+            })
+            .collect::<Vec<_>>();
 
         // The last argument is a tuple with addresses that can be modified.
         let modifies_local = Local::from(modifies.fn_abi().unwrap().args.len());
@@ -254,5 +241,24 @@ impl GotocCtx<'_, '_> {
         );
         self.symbol_table.attach_contract(&mangled_name, goto_contract);
         self.reset_current_fn();
+    }
+
+    /// The goto symbols of the Kani library's statics tagged with one of the `markers`.
+    pub fn kani_statics(&self, markers: &[&str]) -> Vec<Symbol> {
+        let mut crates = rustc_public::find_crates("kani");
+        if crates.is_empty() {
+            // In case we are using `kani_core`.
+            crates.extend(rustc_public::find_crates("core"));
+        }
+        crates
+            .into_iter()
+            .flat_map(|krate| krate.statics())
+            .filter(|static_def| {
+                crate::kani_middle::attributes::fn_marker(*static_def)
+                    .is_some_and(|marker| markers.contains(&marker.as_str()))
+            })
+            .map(|static_def| Instance::from(static_def).mangled_name())
+            .filter_map(|name| self.symbol_table.lookup(&name).cloned())
+            .collect()
     }
 }
